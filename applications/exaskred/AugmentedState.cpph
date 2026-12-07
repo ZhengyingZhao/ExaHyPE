@@ -638,15 +638,29 @@ namespace applications::exahype2::exaskred::riemann {
     }
 
     /**
+     * The deepest dry threshold, in metres, for which the solver moves the water of a side that holds
+     * at most the threshold. A threshold up to this depth only keeps the velocity of very thin water
+     * finite, and the water below it is left over by the numerical scheme. A deeper threshold marks
+     * shallow water that the application treats as dry ground at rest.
+     */
+    constexpr double DeepestResidualWaterThreshold = 1.0e-3;
+
+    /**
      * Limits the momentum that flows into a dry side. The water that arrives is at most as fast as
      * velocityScale, the speed of the side it comes from. dryReceiver tells whether the side holds
-     * at most the dry threshold. A wet side takes the momentum as it is.
+     * at most the dry threshold minimumWaterHeight. A wet side takes the momentum as it is. With
+     * movesResidualWater, all the water that arrives carries momentum. Otherwise only the water that
+     * lifts the side above minimumWaterHeight does, because the side stays at rest below it.
      */
     template <typename T>
     INLINE_METHOD GPU_CALLABLE_METHOD void capDryReceiverMomentum(
       const bool dryReceiver,
+      const bool movesResidualWater,
+      const T    receiverHeightBeforeUpdate,
       const T    incomingWater,
       const T    velocityScale,
+      const T    cfl,
+      const T    minimumWaterHeight,
       T&         incomingMomentumNormal,
       T&         incomingMomentumTransverse
     ) {
@@ -654,7 +668,16 @@ namespace applications::exahype2::exaskred::riemann {
         return;
       }
 
-      const auto admissibleMomentum = std::fmax(incomingWater, T{}) * std::fmax(velocityScale, T{});
+      const auto admissibleWater   = std::fmax(incomingWater, T{});
+      auto       waterWithMomentum = admissibleWater;
+      if (not movesResidualWater) {
+        const auto receiverDepthDeficit =
+          std::fmax(minimumWaterHeight - std::fmax(receiverHeightBeforeUpdate, T{}), T{});
+        waterWithMomentum = std::isfinite(cfl) and cfl > T{}
+          ? std::fmax(cfl * admissibleWater - receiverDepthDeficit, T{}) / cfl
+          : admissibleWater;
+      }
+      const auto admissibleMomentum = waterWithMomentum * std::fmax(velocityScale, T{});
       const auto momentumNorm       = std::sqrt(
         incomingMomentumNormal * incomingMomentumNormal + incomingMomentumTransverse * incomingMomentumTransverse
       );
@@ -830,7 +853,8 @@ namespace applications::exahype2::exaskred::riemann {
    * Solves a wet-dry shallow-water interface over variable bathymetry with
    * George's augmented-state Riemann method and writes the left- and right-going
    * fluctuations. A side that holds at most minimumWaterHeight counts as dry ground
-   * at rest. computeResidualWaterMotion() moves the water that such a side still holds.
+   * at rest. If minimumWaterHeight is at most DeepestResidualWaterThreshold,
+   * computeResidualWaterMotion() moves the water that such a side still holds.
    *
    * @return The largest absolute wave speed.
    * @see https://doi.org/10.1016/j.jcp.2007.10.027
@@ -925,11 +949,12 @@ namespace applications::exahype2::exaskred::riemann {
       hThreshold
     );
 
-    const auto cfl           = dt > 0.0 and h(normal) > 0.0 ? static_cast<T>(dt / h(normal)) : T{};
-    const bool cflIsPositive = std::isfinite(cfl) and cfl > T{};
+    const auto cfl                = dt > 0.0 and h(normal) > 0.0 ? static_cast<T>(dt / h(normal)) : T{};
+    const bool cflIsPositive      = std::isfinite(cfl) and cfl > T{};
+    const bool movesResidualWater = minimumWaterHeight <= DeepestResidualWaterThreshold;
 
     if (wetDryState == WetDryState::DryDry) {
-      if (cflIsPositive) {
+      if (cflIsPositive and movesResidualWater) {
         addResidualWaterMotion<Shortcuts>(
           QL,
           QR,
@@ -1034,8 +1059,12 @@ namespace applications::exahype2::exaskred::riemann {
     auto leftIncomingMomentumTransverse = -FL[Shortcuts::hu + 1 - normal];
     capDryReceiverMomentum(
       originalHLeft <= hThreshold,
+      movesResidualWater,
+      originalHLeft,
       -FL[Shortcuts::h],
       rightVelocityScale,
+      cfl,
+      hThreshold,
       leftIncomingMomentumNormal,
       leftIncomingMomentumTransverse
     );
@@ -1046,15 +1075,19 @@ namespace applications::exahype2::exaskred::riemann {
     auto rightIncomingMomentumTransverse = FR[Shortcuts::hu + 1 - normal];
     capDryReceiverMomentum(
       originalHRight <= hThreshold,
+      movesResidualWater,
+      originalHRight,
       FR[Shortcuts::h],
       leftVelocityScale,
+      cfl,
+      hThreshold,
       rightIncomingMomentumNormal,
       rightIncomingMomentumTransverse
     );
     FR[Shortcuts::hu + normal]     = rightIncomingMomentumNormal;
     FR[Shortcuts::hu + 1 - normal] = rightIncomingMomentumTransverse;
 
-    if (cflIsPositive) {
+    if (cflIsPositive and movesResidualWater) {
       addResidualWaterMotion<Shortcuts>(
         QL,
         QR,
