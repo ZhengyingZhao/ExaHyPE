@@ -7,6 +7,10 @@
 #include "peano4/Loop.h"
 #include "tarch/Assertions.h"
 #include "tarch/accelerator/Scratch.h"
+#include "tarch/la/FixedPointSum.h"
+#include "tarch/la/ScalarOperations.h"
+
+#include <cmath>
 
 /**
  * Returns the threads per team of a launch that asks for one thread per subcell of a cell.
@@ -84,6 +88,231 @@ exahype2::dg::limiting::SubcellScheme<Derived, ComputePrecision>::projectNodesOn
   for (int stage = 0; stage < exahype2::dg::getStagesOfTensorProduct<DIMENSIONS>(); stage++) {
     projectNodesOntoSubcells(nodes, subcells, nodesToSubcells, weights, scratch, stage, thread, threads);
     tarch::accelerator::teamBarrier(team);
+  }
+}
+
+/**
+ * Fills the subcell fineSubcell of the child at childPosition from its parent. If
+ * followsPolynomial is false, the new subcell copies the subcell of the parent that covers it.
+ * Otherwise every value follows the polynomial of the parent: The new subcell takes the value of
+ * the covering subcell plus the change of the mean of the polynomial from the covering subcell to
+ * the new one. The new subcells inside one subcell of the parent then keep its mean.
+ *
+ * The new subcells inside one subcell of the parent copy a value if the polynomial would give one
+ * of them a value outside the range of the covering subcell and the subcells around it, or a sign
+ * that the value has in no subcell of the parent. The other values still follow the polynomial.
+ * A subcell around the covering subcell that lies outside the parent continues the subcells
+ * inside: It takes the value of the closest subcell inside plus, for every axis along which it
+ * lies outside, the smaller of the last two changes towards the boundary, or no change if the two
+ * differ in sign.
+ *
+ * A sum of values that is the same in every node and every subcell of the parent, such as a water
+ * surface at rest, is the same in every new subcell as long as none of these values would change
+ * its sign: Such values leave their ranges in the same subcells.
+ *
+ * prolongationMatrix1D stores one block [coarse][fine] per child interval. The mirror image of a
+ * parent gives the mirror images of its children bit for bit when the tables are mirror symmetric.
+ */
+template <typename Derived, typename ComputePrecision>
+template <typename StoragePrecision>
+INLINE_METHOD GPU_CALLABLE_METHOD void
+exahype2::dg::limiting::SubcellScheme<Derived, ComputePrecision>::interpolateSubcell(
+  const StoragePrecision* NOALIAS const parentNodes,
+  const StoragePrecision* NOALIAS const parentSubcells,
+  StoragePrecision* NOALIAS const       childSubcells,
+  const StoragePrecision* NOALIAS const nodesToSubcells,
+  const double* NOALIAS const           prolongationMatrix1D,
+  const bool                            followsPolynomial,
+  const int                             childPosition,
+  const int                             fineSubcell
+) {
+  constexpr int SubdivisionFactor  = peano4::SubdivisionFactor;
+  constexpr int EntriesPerInterval = NodesPerAxis * NodesPerAxis;
+  ASSERTION(parentNodes != nullptr);
+  ASSERTION(parentSubcells != nullptr);
+  ASSERTION(childSubcells != nullptr);
+  ASSERTION(nodesToSubcells != nullptr);
+  ASSERTION(prolongationMatrix1D != nullptr);
+  ASSERTION(childPosition >= 0 and childPosition < peano4::ChildrenPerCell, childPosition);
+  ASSERTION(fineSubcell >= 0 and fineSubcell < SubcellsPerCell, fineSubcell);
+
+  const auto                         child        = peano4::dDelinearised(childPosition, SubdivisionFactor);
+  const auto                         finePosition = peano4::dDelinearised(fineSubcell, SubcellsPerAxis);
+  tarch::la::Vector<DIMENSIONS, int> coarsePosition;
+  // The place of the new subcell among the new subcells inside the covering subcell.
+  tarch::la::Vector<DIMENSIONS, int> ownOffset;
+  for (int axis = 0; axis < DIMENSIONS; axis++) {
+    const int positionInParent = finePosition(axis) + SubcellsPerAxis * child(axis);
+    coarsePosition(axis)       = positionInParent / SubdivisionFactor;
+    ownOffset(axis)            = positionInParent % SubdivisionFactor;
+  }
+
+  const int fineIndex   = fineSubcell * NumberOfData;
+  const int coarseIndex = peano4::dLinearised(coarsePosition, SubcellsPerAxis) * NumberOfData;
+  for (int value = 0; value < NumberOfData; value++) {
+    childSubcells[fineIndex + value] = parentSubcells[coarseIndex + value];
+  }
+  if (not followsPolynomial) {
+    return;
+  }
+
+  // How much each node of the parent counts in the covering subcell and in each new subcell
+  // inside it, per axis.
+  double coarseWeights[DIMENSIONS][NodesPerAxis];
+  double fineWeights[DIMENSIONS][SubdivisionFactor][NodesPerAxis];
+  for (int axis = 0; axis < DIMENSIONS; axis++) {
+    for (int offset = 0; offset < SubdivisionFactor; offset++) {
+      const int           positionInParent = SubdivisionFactor * coarsePosition(axis) + offset;
+      const int           subcellOfChild   = positionInParent % SubcellsPerAxis;
+      const double* const prolongation =
+        prolongationMatrix1D + static_cast<std::ptrdiff_t>(positionInParent / SubcellsPerAxis) * EntriesPerInterval;
+      for (int node = 0; node < NodesPerAxis; node++) {
+        const auto getTerm = [&](const int fineNode) {
+          return prolongation[node * NodesPerAxis + fineNode]
+            * static_cast<double>(nodesToSubcells[fineNode * SubcellsPerAxis + subcellOfChild]);
+        };
+        double largestTerm = 0.0;
+        for (int fineNode = 0; fineNode < NodesPerAxis; fineNode++) {
+          largestTerm = std::fmax(largestTerm, std::abs(getTerm(fineNode)));
+        }
+        tarch::la::FixedPointSum<NodesPerAxis> weight;
+        weight.clear(largestTerm);
+        for (int fineNode = 0; fineNode < NodesPerAxis; fineNode++) {
+          weight.add(getTerm(fineNode));
+        }
+        fineWeights[axis][offset][node] = weight.round();
+      }
+    }
+    for (int node = 0; node < NodesPerAxis; node++) {
+      coarseWeights[axis][node] = static_cast<double>(nodesToSubcells[node * SubcellsPerAxis + coarsePosition(axis)]);
+    }
+  }
+
+  StoragePrecision ownValues[NumberOfData];
+  for (int value = 0; value < NumberOfData; value++) {
+    auto smallestNode = static_cast<double>(parentNodes[value]);
+    auto largestNode  = smallestNode;
+    for (int node = 1; node < NodesPerCell; node++) {
+      smallestNode = std::fmin(smallestNode, static_cast<double>(parentNodes[node * NumberOfData + value]));
+      largestNode  = std::fmax(largestNode, static_cast<double>(parentNodes[node * NumberOfData + value]));
+    }
+    auto smallestSubcell = static_cast<double>(parentSubcells[value]);
+    auto largestSubcell  = smallestSubcell;
+    for (int subcell = 1; subcell < SubcellsPerCell; subcell++) {
+      smallestSubcell = std::fmin(smallestSubcell, static_cast<double>(parentSubcells[subcell * NumberOfData + value]));
+      largestSubcell  = std::fmax(largestSubcell, static_cast<double>(parentSubcells[subcell * NumberOfData + value]));
+    }
+    // The range of the covering subcell and the subcells around it.
+    const auto getStored = [&](const tarch::la::Vector<DIMENSIONS, int>& position) {
+      return static_cast<double>(parentSubcells[peano4::dLinearised(position, SubcellsPerAxis) * NumberOfData + value]);
+    };
+    const double covering = getStored(coarsePosition);
+    double       smallest = covering;
+    double       largest  = covering;
+    for (int neighbourIndex = 0; neighbourIndex < peano4::ChildrenPerCell; neighbourIndex++) {
+      const auto step =
+        peano4::dDelinearised(neighbourIndex, SubdivisionFactor) - tarch::la::Vector<DIMENSIONS, int>(1);
+      // The subcell of the parent that lies closest to the neighbour.
+      auto closest = coarsePosition + step;
+      for (int axis = 0; axis < DIMENSIONS; axis++) {
+        if (closest(axis) < 0 or closest(axis) >= SubcellsPerAxis) {
+          closest(axis) = coarsePosition(axis);
+        }
+      }
+      const double stored = getStored(closest);
+      // The changes that continue the subcells beyond the boundary, in ascending order.
+      double changes[DIMENSIONS];
+      int    numberOfChanges = 0;
+      if constexpr (SubcellsPerAxis >= 3) {
+        for (int axis = 0; axis < DIMENSIONS; axis++) {
+          const int position = coarsePosition(axis) + step(axis);
+          if (position >= 0 and position < SubcellsPerAxis) {
+            continue;
+          }
+          auto previous = closest;
+          previous(axis) -= step(axis);
+          auto beforePrevious = closest;
+          beforePrevious(axis) -= 2 * step(axis);
+          const double lastChange   = stored - getStored(previous);
+          const double changeBefore = getStored(previous) - getStored(beforePrevious);
+          double       change       = 0.0;
+          if (lastChange > 0.0 and changeBefore > 0.0) {
+            change = std::fmin(lastChange, changeBefore);
+          } else if (lastChange < 0.0 and changeBefore < 0.0) {
+            change = std::fmax(lastChange, changeBefore);
+          }
+          int place = numberOfChanges;
+          while (place > 0 and changes[place - 1] > change) {
+            changes[place] = changes[place - 1];
+            place--;
+          }
+          changes[place] = change;
+          numberOfChanges++;
+        }
+      }
+      double neighbour = stored;
+      for (int entry = 0; entry < numberOfChanges; entry++) {
+        neighbour += changes[entry];
+      }
+      smallest = std::fmin(smallest, neighbour);
+      largest  = std::fmax(largest, neighbour);
+    }
+    if (smallestSubcell >= 0.0) {
+      smallest = std::fmax(smallest, 0.0);
+    }
+    if (largestSubcell <= 0.0) {
+      largest = std::fmin(largest, 0.0);
+    }
+
+    // Each set of weights adds up to one, so the same number can be taken off every node. The
+    // middle of their range keeps the terms small.
+    const double reference   = 0.5 * (smallestNode + largestNode);
+    bool         leavesRange = false;
+    for (int offsetIndex = 0; offsetIndex < peano4::ChildrenPerCell; offsetIndex++) {
+      const auto offset  = peano4::dDelinearised(offsetIndex, SubdivisionFactor);
+      const auto getTerm = [&](const int node) {
+        const auto nodePosition = peano4::dDelinearised(node, NodesPerAxis);
+#if DIMENSIONS == 2
+        const double fineWeight =
+          fineWeights[0][offset(0)][nodePosition(0)] * fineWeights[1][offset(1)][nodePosition(1)];
+        const double coarseWeight = coarseWeights[0][nodePosition(0)] * coarseWeights[1][nodePosition(1)];
+#else
+        const double fineWeight = tarch::la::productInOrderOfMagnitude(
+          fineWeights[0][offset(0)][nodePosition(0)],
+          fineWeights[1][offset(1)][nodePosition(1)],
+          fineWeights[2][offset(2)][nodePosition(2)]
+        );
+        const double coarseWeight = tarch::la::productInOrderOfMagnitude(
+          coarseWeights[0][nodePosition(0)],
+          coarseWeights[1][nodePosition(1)],
+          coarseWeights[2][nodePosition(2)]
+        );
+#endif
+        return (fineWeight - coarseWeight)
+          * (static_cast<double>(parentNodes[node * NumberOfData + value]) - reference);
+      };
+      double largestTerm = 0.0;
+      for (int node = 0; node < NodesPerCell; node++) {
+        largestTerm = std::fmax(largestTerm, std::abs(getTerm(node)));
+      }
+      tarch::la::FixedPointSum<NodesPerCell> change;
+      change.clear(largestTerm);
+      for (int node = 0; node < NodesPerCell; node++) {
+        change.add(getTerm(node));
+      }
+      const auto refined = static_cast<StoragePrecision>(covering + change.round());
+      leavesRange =
+        leavesRange or not(static_cast<double>(refined) >= smallest and static_cast<double>(refined) <= largest);
+      if (offset == ownOffset) {
+        ownValues[value] = refined;
+      }
+    }
+    if (leavesRange) {
+      ownValues[value] = parentSubcells[coarseIndex + value];
+    }
+  }
+  for (int value = 0; value < NumberOfData; value++) {
+    childSubcells[fineIndex + value] = ownValues[value];
   }
 }
 
@@ -880,5 +1109,73 @@ exahype2::dg::limiting::ProjectNodesOntoSubgrids<Derived, StoragePrecision, Comp
       );
     }
   }
+}
+
+/**
+ * Stores in prepared whether the children of the parent in parentSlot follow its polynomial: one
+ * for a limited parent, zero for every other parent.
+ */
+template <typename Derived, typename StoragePrecision, typename ComputePrecision>
+INLINE_METHOD GPU_CALLABLE_METHOD void
+exahype2::dg::limiting::SubgridTransfer<Derived, StoragePrecision, ComputePrecision>::prepareInterpolation(
+  const int                  parentSlot,
+  double* const              prepared,
+  [[maybe_unused]] const int itemOfChunk
+) const {
+  const int status = statuses.getChunk(parentSlot)[static_cast<int>(exahype2::dg::limiting::StatusEntry::Status)];
+  prepared[0]      = status == static_cast<int>(exahype2::dg::limiting::LimiterStatus::Limited) ? 1.0 : 0.0;
+}
+
+/**
+ * Prepares nothing. A parent takes the mean of its children as they are.
+ */
+template <typename Derived, typename StoragePrecision, typename ComputePrecision>
+INLINE_METHOD GPU_CALLABLE_METHOD void
+exahype2::dg::limiting::SubgridTransfer<Derived, StoragePrecision, ComputePrecision>::prepareRestriction(
+  [[maybe_unused]] const int* const childSlots,
+  [[maybe_unused]] double* const    prepared,
+  [[maybe_unused]] const int        itemOfChunk
+) const {}
+
+template <typename Derived, typename StoragePrecision, typename ComputePrecision>
+INLINE_METHOD GPU_CALLABLE_METHOD void
+exahype2::dg::limiting::SubgridTransfer<Derived, StoragePrecision, ComputePrecision>::copy(
+  const int               slot,
+  StoragePrecision* const target,
+  const int               itemOfChunk
+) const {
+  subgrids.copy(slot, target, itemOfChunk);
+}
+
+template <typename Derived, typename StoragePrecision, typename ComputePrecision>
+INLINE_METHOD GPU_CALLABLE_METHOD void
+exahype2::dg::limiting::SubgridTransfer<Derived, StoragePrecision, ComputePrecision>::interpolateFromParent(
+  const int               parentSlot,
+  StoragePrecision* const target,
+  const int               childPosition,
+  const int               itemOfChunk,
+  const double* const     prepared
+) const {
+  Kernel::interpolateSubcell(
+    nodes.getChunk(parentSlot),
+    subgrids.source.getChunk(parentSlot),
+    target,
+    nodesToSubcells,
+    prolongationMatrix,
+    prepared[0] != 0.0,
+    childPosition,
+    itemOfChunk
+  );
+}
+
+template <typename Derived, typename StoragePrecision, typename ComputePrecision>
+INLINE_METHOD GPU_CALLABLE_METHOD void
+exahype2::dg::limiting::SubgridTransfer<Derived, StoragePrecision, ComputePrecision>::restrictFromChildren(
+  const int* const        childSlots,
+  StoragePrecision* const target,
+  const int               itemOfChunk,
+  const double* const     prepared
+) const {
+  subgrids.restrictFromChildren(childSlots, target, itemOfChunk, prepared);
 }
 TARGET_DECLARE_END

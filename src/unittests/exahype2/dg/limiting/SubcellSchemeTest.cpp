@@ -838,3 +838,614 @@ UNIT_TEST(
     }
   }
 }
+
+namespace {
+  using CellPool   = tarch::accelerator::ChunkedMemoryPool<double>;
+  using StatusPool = tarch::accelerator::ChunkedMemoryPool<int>;
+  using SubgridTransfer =
+    exahype2::dg::limiting::SubgridTransfer<exahype2::dg::limiting::unittests::StubSolver, double, double>;
+
+  /**
+   * Returns the matrix that interpolates the nodes of a cell onto the nodes of its children, in the layout of the
+   * generated tables.
+   */
+  exahype2::dg::AMRMatrices1D<Layout::NodesPerAxis> getProlongationMatrix(const Projections& tables) {
+    return exahype2::dg::transposePerChild<Layout::NodesPerAxis>(
+      exahype2::dg::getInterpolationMatrix1D<Layout::NodesPerAxis>(tables.quadraturePoints.data())
+    );
+  }
+
+  /**
+   * A polynomial of degree one over the unit cell.
+   */
+  double getLinearPolynomial(const tarch::la::Vector<DIMENSIONS, double>& x) {
+    double result = 2.0;
+    for (int axis = 0; axis < DIMENSIONS; axis++) {
+      result += (3.0 - 4.0 * axis) * x(axis);
+    }
+    return result;
+  }
+
+  /**
+   * Returns nodes whose unknown is getLinearPolynomial() and whose auxiliary is seven minus the unknown.
+   */
+  std::vector<double> getLinearNodes(const Projections& tables) {
+    std::vector<double> nodes(Layout::ValuesPerCell);
+    for (int node = 0; node < Layout::NodesPerCell; node++) {
+      const auto                            position = peano4::dDelinearised(node, Layout::NodesPerAxis);
+      tarch::la::Vector<DIMENSIONS, double> x;
+      for (int axis = 0; axis < DIMENSIONS; axis++) {
+        x(axis) = tables.quadraturePoints[static_cast<std::size_t>(position(axis))];
+      }
+      nodes[static_cast<std::size_t>(node) * Layout::NumberOfData]     = getLinearPolynomial(x);
+      nodes[static_cast<std::size_t>(node) * Layout::NumberOfData + 1] = 7.0 - getLinearPolynomial(x);
+    }
+    return nodes;
+  }
+
+  /**
+   * Returns the projection of nodes onto the subgrid of their cell.
+   */
+  std::vector<double> getProjection(const Projections& tables, const std::vector<double>& nodes) {
+    std::vector<double> subcells(Layout::SubcellValuesPerCell);
+    Scheme::projectNodesOntoSubcells(nodes.data(), subcells.data(), tables.nodesToSubcells.data());
+    return subcells;
+  }
+
+  /**
+   * Returns the centre of a subcell of a child in the unit cell of its parent.
+   */
+  tarch::la::Vector<DIMENSIONS, double> getCentreInParent(const int child, const int subcell) {
+    const auto                            childPosition = peano4::dDelinearised(child, peano4::SubdivisionFactor);
+    const auto                            finePosition  = peano4::dDelinearised(subcell, Layout::SubcellsPerAxis);
+    tarch::la::Vector<DIMENSIONS, double> centre;
+    for (int axis = 0; axis < DIMENSIONS; axis++) {
+      centre(axis) =
+        (childPosition(axis) + (finePosition(axis) + 0.5) / Layout::SubcellsPerAxis) / peano4::SubdivisionFactor;
+    }
+    return centre;
+  }
+
+  /**
+   * Returns the index of the first value of the subcell of the parent that covers a subcell of a child.
+   */
+  std::size_t getCoveringIndex(const int child, const int subcell) {
+    const auto                         childPosition = peano4::dDelinearised(child, peano4::SubdivisionFactor);
+    const auto                         finePosition  = peano4::dDelinearised(subcell, Layout::SubcellsPerAxis);
+    tarch::la::Vector<DIMENSIONS, int> coarsePosition;
+    for (int axis = 0; axis < DIMENSIONS; axis++) {
+      coarsePosition(axis) =
+        (finePosition(axis) + Layout::SubcellsPerAxis * childPosition(axis)) / peano4::SubdivisionFactor;
+    }
+    return static_cast<std::size_t>(peano4::dLinearised(coarsePosition, Layout::SubcellsPerAxis))
+      * Layout::NumberOfData;
+  }
+
+  /**
+   * Returns the subgrids of the children of a cell with the given nodes and subcells.
+   */
+  std::vector<std::vector<double>> interpolateChildren(
+    const Projections&         tables,
+    const std::vector<double>& nodes,
+    const std::vector<double>& subcells,
+    const bool                 followsPolynomial
+  ) {
+    const auto                       prolongation = getProlongationMatrix(tables);
+    std::vector<std::vector<double>> children(
+      peano4::ChildrenPerCell,
+      std::vector<double>(Layout::SubcellValuesPerCell)
+    );
+    for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+      for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+        Scheme::interpolateSubcell(
+          nodes.data(),
+          subcells.data(),
+          children[static_cast<std::size_t>(child)].data(),
+          tables.nodesToSubcells.data(),
+          prolongation.data(),
+          followsPolynomial,
+          child,
+          subcell
+        );
+      }
+    }
+    return children;
+  }
+
+  /**
+   * Returns the index of the first value of the subcell in the middle of a cell.
+   */
+  std::size_t getMiddleIndex() {
+    return static_cast<std::size_t>(peano4::dLinearised(tarch::la::Vector<DIMENSIONS, int>(1), Layout::SubcellsPerAxis))
+      * Layout::NumberOfData;
+  }
+
+  /**
+   * Returns the mean of the subcells of the children inside every subcell of their parent, value by value.
+   */
+  std::vector<double> getMeansInsideParentSubcells(const std::vector<std::vector<double>>& children) {
+    std::vector<double> means(Layout::SubcellValuesPerCell, 0.0);
+    for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+      for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+        for (std::size_t value = 0; value < Layout::NumberOfData; value++) {
+          means[getCoveringIndex(child, subcell) + value] +=
+            children[static_cast<std::size_t>(child)][static_cast<std::size_t>(subcell) * Layout::NumberOfData + value]
+            / peano4::ChildrenPerCell;
+        }
+      }
+    }
+    return means;
+  }
+} // namespace
+
+UNIT_TEST("The children of a cell that follow its polynomial store the polynomial and keep the sum of two values") {
+  GIVEN(
+    "A cell whose unknown is a polynomial of degree one, whose auxiliary is seven minus the unknown, and whose subgrid is the projection of its nodes"
+  ) {
+    const Projections         tables;
+    const std::vector<double> nodes    = getLinearNodes(tables);
+    const std::vector<double> subcells = getProjection(tables, nodes);
+
+    WHEN("Every child interpolates its subgrid along the polynomial") {
+      const auto children = interpolateChildren(tables, nodes, subcells, true);
+
+      THEN("Every subcell of a child stores the polynomial at its centre, and its two values add up to seven") {
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            const auto                 index = static_cast<std::size_t>(subcell) * Layout::NumberOfData;
+            const std::vector<double>& fine  = children[static_cast<std::size_t>(child)];
+            VALIDATE_NUMERICAL_EQUALS(
+              fine[index],
+              getLinearPolynomial(getCentreInParent(child, subcell)),
+              child,
+              subcell
+            );
+            VALIDATE_NUMERICAL_EQUALS(fine[index] + fine[index + 1], 7.0, child, subcell);
+          }
+        }
+      }
+
+      THEN("The subcells of the children inside one subcell of the cell keep its mean") {
+        const std::vector<double> means = getMeansInsideParentSubcells(children);
+        for (std::size_t entry = 0; entry < means.size(); entry++) {
+          VALIDATE_NUMERICAL_EQUALS(means[entry], subcells[entry], entry);
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST("The children of a cell that follow its polynomial keep what its subcells hold beyond the polynomial") {
+  GIVEN(
+    "A cell whose unknown is a polynomial of degree one at the nodes and whose subgrid is the projection plus 0.01 in every second subcell"
+  ) {
+    const Projections         tables;
+    const std::vector<double> nodes    = getLinearNodes(tables);
+    std::vector<double>       subcells = getProjection(tables, nodes);
+    for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell += 2) {
+      subcells[static_cast<std::size_t>(subcell) * Layout::NumberOfData] += 0.01;
+    }
+
+    WHEN("Every child interpolates its subgrid along the polynomial") {
+      const auto children = interpolateChildren(tables, nodes, subcells, true);
+
+      THEN(
+        "A subcell of a child differs from the covering subcell by the change of the polynomial between their centres"
+      ) {
+        const std::vector<double> projection = getProjection(tables, nodes);
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            const auto index    = static_cast<std::size_t>(subcell) * Layout::NumberOfData;
+            const auto covering = getCoveringIndex(child, subcell);
+            VALIDATE_NUMERICAL_EQUALS(
+              children[static_cast<std::size_t>(child)][index] - subcells[covering],
+              getLinearPolynomial(getCentreInParent(child, subcell)) - projection[covering],
+              child,
+              subcell
+            );
+          }
+        }
+      }
+
+      THEN("The subcells of the children inside one subcell of the cell keep its mean") {
+        const std::vector<double> means = getMeansInsideParentSubcells(children);
+        for (std::size_t entry = 0; entry < means.size(); entry++) {
+          VALIDATE_NUMERICAL_EQUALS(means[entry], subcells[entry], entry);
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST("The children of a cell that do not follow its polynomial copy the covering subcells") {
+  GIVEN("A cell whose unknown is a polynomial of degree one and whose subgrid is the projection of its nodes") {
+    const Projections         tables;
+    const std::vector<double> nodes    = getLinearNodes(tables);
+    const std::vector<double> subcells = getProjection(tables, nodes);
+
+    WHEN("Every child interpolates its subgrid without the polynomial") {
+      const auto children = interpolateChildren(tables, nodes, subcells, false);
+
+      THEN("Every subcell of a child stores the covering subcell") {
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            for (std::size_t value = 0; value < Layout::NumberOfData; value++) {
+              VALIDATE_EQUALS(
+                children[static_cast<std::size_t>(child)]
+                        [static_cast<std::size_t>(subcell) * Layout::NumberOfData + value],
+                subcells[getCoveringIndex(child, subcell) + value],
+                child,
+                subcell,
+                value
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST("A value without a negative subcell in a cell has no negative subcell in its children") {
+  GIVEN(
+    "A cell whose unknown is 0.9 x - 0.13 along the first axis, positive in every subcell and negative at the boundary, and whose auxiliary is seven minus the unknown"
+  ) {
+    const Projections   tables;
+    std::vector<double> nodes(Layout::ValuesPerCell);
+    for (int node = 0; node < Layout::NodesPerCell; node++) {
+      const auto   position = peano4::dDelinearised(node, Layout::NodesPerAxis);
+      const double unknown  = 0.9 * tables.quadraturePoints[static_cast<std::size_t>(position(0))] - 0.13;
+      nodes[static_cast<std::size_t>(node) * Layout::NumberOfData]     = unknown;
+      nodes[static_cast<std::size_t>(node) * Layout::NumberOfData + 1] = 7.0 - unknown;
+    }
+    const std::vector<double> subcells        = getProjection(tables, nodes);
+    double                    smallestSubcell = subcells[0];
+    for (int subcell = 1; subcell < Layout::SubcellsPerCell; subcell++) {
+      smallestSubcell = std::min(smallestSubcell, subcells[static_cast<std::size_t>(subcell) * Layout::NumberOfData]);
+    }
+
+    WHEN("Every child interpolates its subgrid along the polynomial") {
+      const auto children = interpolateChildren(tables, nodes, subcells, true);
+
+      THEN("The smallest subcell of the cell is positive and no subcell of a child is smaller") {
+        VALIDATE(smallestSubcell > 0.0, smallestSubcell);
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            VALIDATE(
+              children[static_cast<std::size_t>(child)][static_cast<std::size_t>(subcell) * Layout::NumberOfData]
+                >= smallestSubcell,
+              child,
+              subcell
+            );
+          }
+        }
+      }
+
+      THEN(
+        "Inside the first layer of subcells along the first axis, the unknown stores the covering subcell and the auxiliary follows the polynomial"
+      ) {
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            const auto covering = getCoveringIndex(child, subcell);
+            if ((covering / Layout::NumberOfData) % Layout::SubcellsPerAxis != 0) {
+              continue;
+            }
+            const auto                 index = static_cast<std::size_t>(subcell) * Layout::NumberOfData;
+            const std::vector<double>& fine  = children[static_cast<std::size_t>(child)];
+            VALIDATE_EQUALS(fine[index], subcells[covering], child, subcell);
+            VALIDATE_NUMERICAL_EQUALS(
+              fine[index + 1],
+              7.13 - 0.9 * getCentreInParent(child, subcell)(0),
+              child,
+              subcell
+            );
+          }
+        }
+      }
+
+      THEN("The subcells of the children inside one subcell of the cell keep its mean") {
+        const std::vector<double> means = getMeansInsideParentSubcells(children);
+        for (std::size_t entry = 0; entry < means.size(); entry++) {
+          VALIDATE_NUMERICAL_EQUALS(means[entry], subcells[entry], entry);
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST(
+  "The children of a cell copy a value that would leave the range of the subcells around and follow the polynomial with the other value"
+) {
+  GIVEN(
+    "A cell whose unknown is a polynomial of degree one, whose auxiliary is seven minus the unknown, and whose subgrid is the projection with ten more of the unknown in the middle subcell"
+  ) {
+    const Projections         tables;
+    const std::vector<double> nodes    = getLinearNodes(tables);
+    std::vector<double>       subcells = getProjection(tables, nodes);
+    subcells[getMiddleIndex()] += 10.0;
+
+    WHEN("Every child interpolates its subgrid along the polynomial") {
+      const auto children = interpolateChildren(tables, nodes, subcells, true);
+
+      THEN(
+        "The unknown copies the middle subcell inside it and follows the polynomial elsewhere, and the auxiliary follows the polynomial everywhere"
+      ) {
+        const std::vector<double> projection = getProjection(tables, nodes);
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            const auto                 index    = static_cast<std::size_t>(subcell) * Layout::NumberOfData;
+            const auto                 covering = getCoveringIndex(child, subcell);
+            const std::vector<double>& fine     = children[static_cast<std::size_t>(child)];
+            const double               expected = getLinearPolynomial(getCentreInParent(child, subcell));
+            if (covering == getMiddleIndex()) {
+              VALIDATE_EQUALS(fine[index], subcells[covering], child, subcell);
+            } else {
+              VALIDATE_NUMERICAL_EQUALS(
+                fine[index] - subcells[covering],
+                expected - projection[covering],
+                child,
+                subcell
+              );
+            }
+            VALIDATE_NUMERICAL_EQUALS(fine[index + 1], 7.0 - expected, child, subcell);
+          }
+        }
+      }
+
+      THEN("The subcells of the children inside one subcell of the cell keep its mean") {
+        const std::vector<double> means = getMeansInsideParentSubcells(children);
+        for (std::size_t entry = 0; entry < means.size(); entry++) {
+          VALIDATE_NUMERICAL_EQUALS(means[entry], subcells[entry], entry);
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST(
+  "Two values whose sum is equal in every node and subcell of a cell keep the sum where they leave their ranges"
+) {
+  GIVEN(
+    "A cell whose unknown is a polynomial of degree one, whose auxiliary is seven minus the unknown, and whose middle subcell holds ten more of the unknown and ten less of the auxiliary than the projection"
+  ) {
+    const Projections         tables;
+    const std::vector<double> nodes    = getLinearNodes(tables);
+    std::vector<double>       subcells = getProjection(tables, nodes);
+    subcells[getMiddleIndex()] += 10.0;
+    subcells[getMiddleIndex() + 1] -= 10.0;
+
+    WHEN("Every child interpolates its subgrid along the polynomial") {
+      const auto children = interpolateChildren(tables, nodes, subcells, true);
+
+      THEN(
+        "Both values copy the middle subcell inside it, and the two values add up to seven in every subcell of a child"
+      ) {
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            const auto                 index    = static_cast<std::size_t>(subcell) * Layout::NumberOfData;
+            const auto                 covering = getCoveringIndex(child, subcell);
+            const std::vector<double>& fine     = children[static_cast<std::size_t>(child)];
+            if (covering == getMiddleIndex()) {
+              VALIDATE_EQUALS(fine[index], subcells[covering], child, subcell);
+              VALIDATE_EQUALS(fine[index + 1], subcells[covering + 1], child, subcell);
+            }
+            VALIDATE_NUMERICAL_EQUALS(fine[index] + fine[index + 1], 7.0, child, subcell);
+          }
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST("The children of a cell keep the range of a value that jumps one subcell inside the boundary of the cell") {
+  GIVEN(
+    "A cell whose unknown is one in the first two layers of subcells along the first axis and 0.125 in the last layer, whose nodes hold 1.2 - 0.9 x along that axis, and whose auxiliary is a polynomial of degree one"
+  ) {
+    const Projections   tables;
+    std::vector<double> nodes    = getLinearNodes(tables);
+    std::vector<double> subcells = getProjection(tables, nodes);
+    for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+      subcells[static_cast<std::size_t>(subcell) * Layout::NumberOfData] =
+        subcell % Layout::SubcellsPerAxis == Layout::SubcellsPerAxis - 1 ? 0.125 : 1.0;
+    }
+    for (int node = 0; node < Layout::NodesPerCell; node++) {
+      const auto position = peano4::dDelinearised(node, Layout::NodesPerAxis);
+      nodes[static_cast<std::size_t>(node) * Layout::NumberOfData] =
+        1.2 - 0.9 * tables.quadraturePoints[static_cast<std::size_t>(position(0))];
+    }
+
+    WHEN("Every child interpolates its subgrid along the polynomial") {
+      const auto children = interpolateChildren(tables, nodes, subcells, true);
+
+      THEN(
+        "The unknown of every subcell of a child lies between 0.125 and one, and the auxiliary follows the polynomial"
+      ) {
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            const auto                 index = static_cast<std::size_t>(subcell) * Layout::NumberOfData;
+            const std::vector<double>& fine  = children[static_cast<std::size_t>(child)];
+            VALIDATE(fine[index] >= 0.125 and fine[index] <= 1.0, child, subcell, fine[index]);
+            VALIDATE_NUMERICAL_EQUALS(
+              fine[index + 1],
+              7.0 - getLinearPolynomial(getCentreInParent(child, subcell)),
+              child,
+              subcell
+            );
+          }
+        }
+      }
+
+      THEN("The subcells of the children inside one subcell of the cell keep its mean") {
+        const std::vector<double> means = getMeansInsideParentSubcells(children);
+        for (std::size_t entry = 0; entry < means.size(); entry++) {
+          VALIDATE_NUMERICAL_EQUALS(means[entry], subcells[entry], entry);
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST("A value that is equal in every subcell of a cell is equal in every subcell of its children") {
+  GIVEN("A cell whose nodes and subcells store the unknown three and the auxiliary -1.5") {
+    const Projections         tables;
+    const std::vector<double> nodes    = getConstantNodes(3.0, -1.5);
+    const std::vector<double> subcells = getConstantSubgrid(3.0, -1.5);
+
+    WHEN("Every child interpolates its subgrid along the polynomial") {
+      const auto children = interpolateChildren(tables, nodes, subcells, true);
+
+      THEN("Every subcell of every child stores the state") {
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            const auto index = static_cast<std::size_t>(subcell) * Layout::NumberOfData;
+            VALIDATE_EQUALS(children[static_cast<std::size_t>(child)][index], 3.0, child, subcell);
+            VALIDATE_EQUALS(children[static_cast<std::size_t>(child)][index + 1], -1.5, child, subcell);
+          }
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST("The children of the mirror image of a cell are the mirror images of the children of the cell") {
+  GIVEN(
+    "A cell whose subgrid is the projection of a polynomial of degree one plus 0.01 in every second subcell, and its mirror image along the first axis"
+  ) {
+    const Projections         tables;
+    const std::vector<double> nodes    = getLinearNodes(tables);
+    std::vector<double>       subcells = getProjection(tables, nodes);
+    for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell += 2) {
+      subcells[static_cast<std::size_t>(subcell) * Layout::NumberOfData] += 0.01;
+    }
+    std::vector<double> mirroredNodes(nodes.size());
+    std::vector<double> mirroredSubcells(subcells.size());
+    const auto          mirror = [](const int index, const int entriesPerAxis) {
+      auto position = peano4::dDelinearised(index, entriesPerAxis);
+      position(0)   = entriesPerAxis - 1 - position(0);
+      return peano4::dLinearised(position, entriesPerAxis);
+    };
+    for (int node = 0; node < Layout::NodesPerCell; node++) {
+      for (int value = 0; value < Layout::NumberOfData; value++) {
+        mirroredNodes[static_cast<std::size_t>(mirror(node, Layout::NodesPerAxis) * Layout::NumberOfData + value)] =
+          nodes[static_cast<std::size_t>(node * Layout::NumberOfData + value)];
+      }
+    }
+    for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+      for (int value = 0; value < Layout::NumberOfData; value++) {
+        mirroredSubcells[static_cast<std::size_t>(
+          mirror(subcell, Layout::SubcellsPerAxis) * Layout::NumberOfData + value
+        )] = subcells[static_cast<std::size_t>(subcell * Layout::NumberOfData + value)];
+      }
+    }
+
+    WHEN("Every child of both cells interpolates its subgrid along the polynomial") {
+      const auto children         = interpolateChildren(tables, nodes, subcells, true);
+      const auto mirroredChildren = interpolateChildren(tables, mirroredNodes, mirroredSubcells, true);
+
+      THEN("Every subcell of a child equals the mirrored subcell of the mirrored child bitwise") {
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          const int mirroredChild = mirror(child, peano4::SubdivisionFactor);
+          for (int subcell = 0; subcell < Layout::SubcellsPerCell; subcell++) {
+            const int mirroredSubcell = mirror(subcell, Layout::SubcellsPerAxis);
+            for (int value = 0; value < Layout::NumberOfData; value++) {
+              VALIDATE_EQUALS(
+                children[static_cast<std::size_t>(child)]
+                        [static_cast<std::size_t>(subcell * Layout::NumberOfData + value)],
+                mirroredChildren[static_cast<std::size_t>(mirroredChild)]
+                                [static_cast<std::size_t>(mirroredSubcell * Layout::NumberOfData + value)],
+                child,
+                subcell,
+                value
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+UNIT_TEST("The subgrid transfer of a regrid follows the polynomial of a limited parent only") {
+  GIVEN("Pools with the nodes and the subgrid of one cell in three slots: a limited, a troubled and a regular cell") {
+    const Projections         tables;
+    const auto                prolongation = getProlongationMatrix(tables);
+    const std::vector<double> nodes        = getLinearNodes(tables);
+    const std::vector<double> subcells     = getProjection(tables, nodes);
+    CellPool                  nodePool(Layout::ValuesPerCell, tarch::MemoryLocation::Heap);
+    CellPool                  subcellPool(Layout::SubcellValuesPerCell, tarch::MemoryLocation::Heap);
+    StatusPool                statusPool(exahype2::dg::limiting::NumberOfStatusEntries, tarch::MemoryLocation::Heap);
+    nodePool.reserve(3);
+    subcellPool.reserve(3);
+    statusPool.reserve(3);
+    for (int slot = 0; slot < 3; slot++) {
+      std::copy(nodes.begin(), nodes.end(), nodePool.getChunk(slot));
+      std::copy(subcells.begin(), subcells.end(), subcellPool.getChunk(slot));
+      std::fill_n(statusPool.getChunk(slot), exahype2::dg::limiting::NumberOfStatusEntries, 0);
+    }
+    statusPool.getChunk(0)[static_cast<int>(exahype2::dg::limiting::StatusEntry::Status)] =
+      static_cast<int>(exahype2::dg::limiting::LimiterStatus::Limited);
+    statusPool.getChunk(1)[static_cast<int>(exahype2::dg::limiting::StatusEntry::Status)] =
+      static_cast<int>(exahype2::dg::limiting::LimiterStatus::Troubled);
+    statusPool.getChunk(2)[static_cast<int>(exahype2::dg::limiting::StatusEntry::Status)] =
+      static_cast<int>(exahype2::dg::limiting::LimiterStatus::Regular);
+    const SubgridTransfer transfer{
+      {std::as_const(subcellPool).getView()},
+      std::as_const(nodePool).getView(),
+      std::as_const(statusPool).getView(),
+      tables.nodesToSubcells.data(),
+      prolongation.data()
+    };
+
+    WHEN("The transfer prepares the three cells and interpolates their children") {
+      double                           prepared[3][SubgridTransfer::PreparedValuesPerChunk];
+      std::vector<std::vector<double>> children[3];
+      for (int slot = 0; slot < 3; slot++) {
+        for (int item = 0; item < SubgridTransfer::PreparationItemsPerChunk; item++) {
+          transfer.prepareInterpolation(slot, prepared[slot], item);
+        }
+        children[slot].assign(peano4::ChildrenPerCell, std::vector<double>(Layout::SubcellValuesPerCell));
+        for (int child = 0; child < peano4::ChildrenPerCell; child++) {
+          for (int item = 0; item < SubgridTransfer::WorkItemsPerChunk; item++) {
+            transfer.interpolateFromParent(
+              slot,
+              children[slot][static_cast<std::size_t>(child)].data(),
+              child,
+              item,
+              prepared[slot]
+            );
+          }
+        }
+      }
+
+      THEN(
+        "The children of the limited cell follow its polynomial and the children of the other cells copy the subcells"
+      ) {
+        VALIDATE_EQUALS(prepared[0][0], 1.0);
+        VALIDATE_EQUALS(prepared[1][0], 0.0);
+        VALIDATE_EQUALS(prepared[2][0], 0.0);
+        const auto followers = interpolateChildren(tables, nodes, subcells, true);
+        const auto copies    = interpolateChildren(tables, nodes, subcells, false);
+        for (std::size_t child = 0; child < followers.size(); child++) {
+          for (std::size_t entry = 0; entry < followers[child].size(); entry++) {
+            VALIDATE_EQUALS(children[0][child][entry], followers[child][entry], child, entry);
+            VALIDATE_EQUALS(children[1][child][entry], copies[child][entry], child, entry);
+            VALIDATE_EQUALS(children[2][child][entry], copies[child][entry], child, entry);
+          }
+        }
+      }
+    }
+
+    WHEN("The transfer copies the limited cell") {
+      std::vector<double> copy(Layout::SubcellValuesPerCell);
+      for (int item = 0; item < SubgridTransfer::WorkItemsPerChunk; item++) {
+        transfer.copy(0, copy.data(), item);
+      }
+
+      THEN("The copy stores the subgrid of the cell") {
+        for (std::size_t entry = 0; entry < copy.size(); entry++) {
+          VALIDATE_EQUALS(copy[entry], subcells[entry], entry);
+        }
+      }
+    }
+  }
+}

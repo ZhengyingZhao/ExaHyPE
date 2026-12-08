@@ -5,6 +5,7 @@
 #include "exahype2/TimeStepping.h"
 #include "exahype2/dg/Basis.h"
 #include "exahype2/dg/Kernels.h"
+#include "exahype2/dg/limiting/LimiterStatus.h"
 #include "exahype2/fv/FiniteVolumeScheme.h"
 #include "exahype2/fv/Kernels.h"
 #include "exahype2/terms/DiffusiveSourceTerm.h"
@@ -39,6 +40,9 @@ namespace exahype2::dg::limiting {
 
   template <typename Derived, typename StoragePrecision, typename ComputePrecision>
   struct ProjectNodesOntoSubgrids;
+
+  template <typename Derived, typename StoragePrecision, typename ComputePrecision>
+  struct SubgridTransfer;
 } // namespace exahype2::dg::limiting
 
 TARGET_DECLARE
@@ -98,6 +102,18 @@ public:
     StoragePrecision* NOALIAS       subcells,
     const StoragePrecision* NOALIAS nodesToSubcells,
     StoragePrecision* NOALIAS       scratch
+  );
+
+  template <typename StoragePrecision>
+  static INLINE_METHOD GPU_CALLABLE_METHOD void interpolateSubcell(
+    const StoragePrecision* NOALIAS parentNodes,
+    const StoragePrecision* NOALIAS parentSubcells,
+    StoragePrecision* NOALIAS       childSubcells,
+    const StoragePrecision* NOALIAS nodesToSubcells,
+    const double* NOALIAS           prolongationMatrix1D,
+    bool                            followsPolynomial,
+    int                             childPosition,
+    int                             fineSubcell
   );
 
   template <typename StoragePrecision>
@@ -460,6 +476,59 @@ struct exahype2::dg::limiting::ProjectNodesOntoSubgrids final {
   StoragePrecision*              scratch{nullptr};
 
   INLINE_METHOD GPU_CALLABLE_METHOD void operator()(int entry, tarch::accelerator::TeamHandle team) const;
+};
+
+/**
+ * Fills the subgrids of the new grid from the old grid during a regrid. A cell that stays keeps its
+ * subgrid. A parent that replaces its children takes the mean of their subcells. The children of a
+ * refined cell take their subgrids from the parent. A limited parent runs the subcell scheme with a
+ * solution that its polynomial describes, so its children follow the polynomial. The children of
+ * every other parent copy its subcells: A troubled parent holds a solution that its polynomial may
+ * not describe, and no child reads the subgrid of a parent on the Galerkin scheme. The regrid
+ * first asks once per parent which of the two applies and then fills one subcell per call.
+ *
+ * @see SubcellScheme::interpolateSubcell()
+ */
+template <typename Derived, typename StoragePrecision, typename ComputePrecision>
+struct exahype2::dg::limiting::SubgridTransfer final {
+  using Kernel     = exahype2::dg::limiting::SubcellScheme<Derived, ComputePrecision>;
+  using CellPool   = tarch::accelerator::ChunkedMemoryPool<StoragePrecision>;
+  using StatusPool = tarch::accelerator::ChunkedMemoryPool<int>;
+
+  static constexpr int WorkItemsPerChunk        = Kernel::SubcellsPerCell;
+  static constexpr int PreparedValuesPerChunk   = 1;
+  static constexpr int PreparationItemsPerChunk = 1;
+
+  exahype2::fv::PatchTransfer<Derived, StoragePrecision, ComputePrecision> subgrids{};
+  typename CellPool::ConstView                                             nodes{};
+  StatusPool::ConstView                                                    statuses{};
+  const StoragePrecision*                                                  nodesToSubcells{nullptr};
+  const double*                                                            prolongationMatrix{nullptr};
+
+  INLINE_METHOD GPU_CALLABLE_METHOD void prepareInterpolation(int parentSlot, double* prepared, int itemOfChunk) const;
+
+  INLINE_METHOD GPU_CALLABLE_METHOD void prepareRestriction(
+    const int* childSlots,
+    double*    prepared,
+    int        itemOfChunk
+  ) const;
+
+  INLINE_METHOD GPU_CALLABLE_METHOD void copy(int slot, StoragePrecision* target, int itemOfChunk) const;
+
+  INLINE_METHOD GPU_CALLABLE_METHOD void interpolateFromParent(
+    int               parentSlot,
+    StoragePrecision* target,
+    int               childPosition,
+    int               itemOfChunk,
+    const double*     prepared
+  ) const;
+
+  INLINE_METHOD GPU_CALLABLE_METHOD void restrictFromChildren(
+    const int*        childSlots,
+    StoragePrecision* target,
+    int               itemOfChunk,
+    const double*     prepared
+  ) const;
 };
 TARGET_DECLARE_END
 
